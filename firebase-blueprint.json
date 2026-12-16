@@ -1,0 +1,187 @@
+{
+  "entities": {
+    "UserProfileDoc": {
+      "title": "UserProfileDoc",
+      "description": "Authenticated user's HMA AI Studio profile, UI preferences, AI engine preference, and narration voice speeds.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Authentication UID matching the document owner."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Optional Google account display name."
+        },
+        "email": {
+          "type": "string",
+          "description": "Optional Google account email address (PII, owner-only read)."
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Optional Google profile photo URL."
+        },
+        "uiLanguage": {
+          "type": "string",
+          "enum": ["BURMESE", "ENGLISH"],
+          "description": "Preferred Studio UI language."
+        },
+        "darkThemeEnabled": {
+          "type": "boolean",
+          "description": "Whether dark mode theme is enabled."
+        },
+        "selectedAiEngine": {
+          "type": "string",
+          "enum": ["GEMINI_AI", "HMA_AI"],
+          "description": "Selected active AI engine."
+        },
+        "defaultVoicePersona": {
+          "type": "string",
+          "enum": ["THIHA_FREE", "NILAR_FREE", "HMA_VOICE", "HMA_DEEP", "HMA_GIRL"],
+          "description": "Default narration voice persona."
+        },
+        "voiceSpeedMap": {
+          "type": "object",
+          "description": "Per-voice speed map (VoicePersona name -> Double speed)."
+        },
+        "completedHelpSteps": {
+          "type": "array",
+          "description": "Completed onboarding HelpStepCategory enum names."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "uiLanguage",
+        "darkThemeEnabled",
+        "selectedAiEngine",
+        "defaultVoicePersona",
+        "voiceSpeedMap",
+        "completedHelpSteps",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SavedRecapDoc": {
+      "title": "SavedRecapDoc",
+      "description": "User-authored or AI-generated movie recap script and timecoded subtitles synced under the owner's subcollection.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Authentication UID matching the document owner."
+        },
+        "clientKey": {
+          "type": "string",
+          "description": "Deterministic alphanumeric document key used for idempotent local-cloud merging."
+        },
+        "title": {
+          "type": "string",
+          "description": "Recap title."
+        },
+        "videoName": {
+          "type": "string",
+          "description": "Associated source video filename."
+        },
+        "videoUri": {
+          "type": "string",
+          "description": "Optional local or content URI string for reopening on the same device."
+        },
+        "outputLanguage": {
+          "type": "string",
+          "enum": ["BURMESE", "BILINGUAL", "ENGLISH"],
+          "description": "Recap output language enum name."
+        },
+        "tone": {
+          "type": "string",
+          "enum": ["STORY_NARRATION", "DIALOGUE_STYLE", "RAW_NARRATION", "RAW_DIALOGUE"],
+          "description": "Recap narration tone enum name."
+        },
+        "length": {
+          "type": "string",
+          "enum": ["SHORT", "STANDARD", "DETAILED", "LONG_MOVIE", "FULL_CINEMA"],
+          "description": "Recap length preset enum name."
+        },
+        "estimatedDuration": {
+          "type": "string",
+          "description": "Estimated narration duration label."
+        },
+        "genreTags": {
+          "type": "array",
+          "description": "Bounded list of genre tags."
+        },
+        "openingHook": {
+          "type": "string",
+          "description": "Opening hook narration line."
+        },
+        "beats": {
+          "type": "array",
+          "description": "Ordered scene beats (each entry is a map with timecode, visualCue, narration, sourceTimecode)."
+        },
+        "subtitles": {
+          "type": "array",
+          "description": "Ordered subtitle cues (each entry is a map with startMs, endMs, text)."
+        },
+        "closingCta": {
+          "type": "string",
+          "description": "Closing call-to-action line."
+        },
+        "recapCreatedAtMs": {
+          "type": "integer",
+          "description": "Recap creation timestamp in epoch milliseconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "clientKey",
+        "title",
+        "videoName",
+        "outputLanguage",
+        "tone",
+        "length",
+        "estimatedDuration",
+        "genreTags",
+        "openingHook",
+        "beats",
+        "subtitles",
+        "closingCta",
+        "recapCreatedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfileDoc"
+      },
+      "description": "Owner-only user profile document storing Google account display metadata, Studio language/theme, AI engine preference, and voice settings."
+    },
+    "/users/{userId}/recaps/{recapId}": {
+      "schema": {
+        "$ref": "#/entities/SavedRecapDoc"
+      },
+      "description": "Owner-only subcollection storing synced movie recap scripts, scene beats, and timecoded subtitles."
+    }
+  }
+}

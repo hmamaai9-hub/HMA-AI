@@ -1,0 +1,6 @@
+{
+  "name": "HMA AI",
+  "description": "Multimodal AI assistant powered by Gemini for smart chat, image analysis, and creative workflows.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
