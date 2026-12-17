@@ -46,7 +46,7 @@ jobs:
             SDKMANAGER="$(command -v sdkmanager || true)"
           fi
           if [[ -z "$SDKMANAGER" ]]; then
-            echo "Error: sdkmanager not found under $SDK_ROOT"
+            echo "::error::sdkmanager not found under $SDK_ROOT"
             exit 1
           fi
           echo "Using sdkmanager: $SDKMANAGER"
@@ -62,22 +62,25 @@ jobs:
       - name: Prepare debug signing keystore
         run: |
           if [ -f debug.keystore.base64 ]; then
-            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
-          elif [ ! -f debug.keystore ]; then
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore 2>/dev/null || rm -f debug.keystore
+          fi
+          if [ ! -f debug.keystore ] || ! keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+            rm -f debug.keystore
+            echo "Generating fresh debug.keystore fallback..."
             keytool -genkeypair -v -keystore debug.keystore \
               -storepass android -alias androiddebugkey -keypass android \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Run unit and Robolectric tests
-        run: ./gradlew :app:testDebugUnitTest --max-workers=2 -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" --console=plain
-
-      - name: Run Android Lint
-        run: ./gradlew :app:lintDebug --max-workers=2 -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" --console=plain
-
-      - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --max-workers=2 -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" --console=plain
+      - name: Run tests, Android Lint, and build Debug APK
+        run: |
+          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug \
+            --max-workers=2 \
+            --no-daemon \
+            --no-configuration-cache \
+            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8" \
+            --console=plain
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v7
@@ -94,9 +97,13 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "${RUNNER_TEMP}/upload-keystore.jks"
+            if ! printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "${RUNNER_TEMP}/upload-keystore.jks"; then
+              echo "::error::Failed to base64-decode RELEASE_KEYSTORE_BASE64."
+              exit 1
+            fi
             if ! keytool -list -keystore "${RUNNER_TEMP}/upload-keystore.jks" -storepass "$STORE_PASSWORD" -alias upload >/dev/null 2>&1; then
-              echo "::error::RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, or key alias 'upload' is invalid."
+              echo "::error::Keystore validation failed. Verify STORE_PASSWORD and ensure key alias 'upload' exists in RELEASE_KEYSTORE_BASE64."
+              keytool -list -keystore "${RUNNER_TEMP}/upload-keystore.jks" -storepass "$STORE_PASSWORD" 2>&1 | head -n 15 || true
               exit 1
             fi
             echo "KEYSTORE_PATH=${RUNNER_TEMP}/upload-keystore.jks" >> "$GITHUB_ENV"
@@ -111,7 +118,13 @@ jobs:
         env:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease :app:bundleRelease --max-workers=2 -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" --console=plain
+        run: |
+          ./gradlew :app:assembleRelease :app:bundleRelease \
+            --max-workers=2 \
+            --no-daemon \
+            --no-configuration-cache \
+            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8" \
+            --console=plain
 
       - name: Upload Release APK & AAB artifacts
         if: steps.release_check.outputs.has_signing == 'true'
@@ -152,12 +165,16 @@ jobs:
             STAGE_DIR="${RUNNER_TEMP}/release-assets"
             mkdir -p "${STAGE_DIR}"
 
-            DEBUG_APK="$(ls app/build/outputs/apk/debug/*.apk | head -n 1)"
+            DEBUG_APK="$(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)"
+            if [[ -z "${DEBUG_APK}" ]]; then
+              echo "::error::Debug APK not found after build."
+              exit 1
+            fi
             cp "${DEBUG_APK}" "${STAGE_DIR}/HMA-AI-${TAG_NAME}-debug.apk"
 
             if [[ "${HAS_SIGNING}" == "true" ]]; then
-              RELEASE_APK="$(ls app/build/outputs/apk/release/*.apk | head -n 1)"
-              RELEASE_AAB="$(ls app/build/outputs/bundle/release/*.aab | head -n 1)"
+              RELEASE_APK="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
+              RELEASE_AAB="$(find app/build/outputs/bundle/release -maxdepth 1 -name '*.aab' | head -n 1)"
               cp "${RELEASE_APK}" "${STAGE_DIR}/HMA-AI-${TAG_NAME}-release.apk"
               cp "${RELEASE_AAB}" "${STAGE_DIR}/HMA-AI-${TAG_NAME}-release.aab"
             fi
@@ -165,9 +182,7 @@ jobs:
 
           {
             echo "### HMA AI Build Summary"
-            echo "- Tests: Passed (:app:testDebugUnitTest)"
-            echo "- Android Lint: Passed (:app:lintDebug)"
-            echo "- Debug APK: Built"
+            echo "- Tests, Android Lint & Debug APK: Passed"
             if [[ "${HAS_SIGNING}" == "true" ]]; then
               echo "- Signed Release APK & AAB: Built (R8 enabled)"
             else
@@ -186,6 +201,10 @@ jobs:
         run: |
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" "${RUNNER_TEMP}"/release-assets/* --clobber
+          elif git ls-remote --exit-code --tags origin "refs/tags/${TAG_NAME}" >/dev/null 2>&1; then
+            gh release create "$TAG_NAME" "${RUNNER_TEMP}"/release-assets/* \
+              --title "HMA AI ${TAG_NAME}" \
+              --generate-notes
           else
             gh release create "$TAG_NAME" "${RUNNER_TEMP}"/release-assets/* \
               --target "$GITHUB_SHA" \
