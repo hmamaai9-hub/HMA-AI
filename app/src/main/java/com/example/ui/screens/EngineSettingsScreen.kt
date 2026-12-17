@@ -88,7 +88,8 @@ fun EngineSettingsScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .widthIn(max = 760.dp),
+                .widthIn(max = 760.dp)
+                .testTag("engine_settings_list"),
             contentPadding = PaddingValues(
                 start = 16.dp,
                 end = 16.dp,

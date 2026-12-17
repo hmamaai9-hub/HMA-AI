@@ -157,7 +157,7 @@ object ExternalSubtitleParser {
         if (cues.isEmpty()) return 0 to ""
         val namedSpeakers = linkedSetOf<String>()
         val colonPrefixRegex = Regex("""^([A-Za-z\u1000-\u109F][A-Za-z0-9\u1000-\u109F ._-]{1,22}):\s+.+$""")
-        val bracketPrefixRegex = Regex("""^[\[(]([A-Za-z\u1000-\u109F][A-Za-z0-9\u1000-\u109F ._-]{1,22})[\])]\s+.+$""")
+        val bracketPrefixRegex = Regex("""^[\[(]([A-Za-z\u1000-\u109F][A-Za-z0-9\u1000-\u109F ._-]{1,22})[\])]:?\s+.+$""")
         var turnDashCount = 0
 
         for (cue in cues) {

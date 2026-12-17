@@ -40,8 +40,8 @@ import org.json.JSONObject
 private const val TAG = "GeminiRecapService"
 private const val PRIMARY_MODEL = "gemini-4-hydrogen"
 private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
-private const val PRIMARY_TIMEOUT_MS = 30_000L
-private const val FALLBACK_TIMEOUT_MS = 45_000L
+private const val PRIMARY_TIMEOUT_MS = 25_000L
+private const val FALLBACK_TIMEOUT_MS = 35_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -72,7 +72,41 @@ sealed class VideoPayload {
     data class ChapteredSequence(val chapters: List<ChapterKeyframeBatch>) : VideoPayload()
 }
 
-class GeminiRecapService {
+internal enum class RecapModelSlot(val modelName: String) {
+    GEMINI_PRIMARY(PRIMARY_MODEL),
+    GEMINI_FALLBACK(FALLBACK_MODEL),
+    HMA_PRIMARY(PRIMARY_MODEL),
+    HMA_FALLBACK(FALLBACK_MODEL),
+    FAIR_USE_PRIMARY(PRIMARY_MODEL),
+    FAIR_USE_FALLBACK(FALLBACK_MODEL),
+    SPEAKER_ROSTER(FALLBACK_MODEL)
+}
+
+internal data class RecapModelRequest(
+    val slot: RecapModelSlot,
+    val modelName: String,
+    val promptSummary: String,
+    val keyframeLabels: List<String> = emptyList(),
+    val hasDirectMedia: Boolean = false
+)
+
+internal fun interface RecapTransport {
+    suspend fun streamText(
+        request: RecapModelRequest,
+        onChunk: suspend (String) -> Unit
+    ): String
+}
+
+class GeminiRecapService internal constructor(
+    private val testTransport: RecapTransport? = null,
+    private val primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+    private val fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS
+) {
+    constructor() : this(
+        testTransport = null,
+        primaryTimeoutMs = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs = FALLBACK_TIMEOUT_MS
+    )
 
     private val beatSchema = Schema.obj(
         properties = mapOf(
@@ -240,8 +274,27 @@ class GeminiRecapService {
         )
     }
 
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
+    private fun modelSlotsForEngine(engine: AiEngineMode): Pair<RecapModelSlot, RecapModelSlot> =
+        if (engine == AiEngineMode.HMA_AI) {
+            RecapModelSlot.HMA_PRIMARY to RecapModelSlot.HMA_FALLBACK
+        } else {
+            RecapModelSlot.GEMINI_PRIMARY to RecapModelSlot.GEMINI_FALLBACK
+        }
+
+    private fun resolveModelForSlot(slot: RecapModelSlot): GenerativeModel = when (slot) {
+        RecapModelSlot.GEMINI_PRIMARY -> primaryRecapModel
+        RecapModelSlot.GEMINI_FALLBACK -> fallbackRecapModel
+        RecapModelSlot.HMA_PRIMARY -> hmaPrimaryRecapModel
+        RecapModelSlot.HMA_FALLBACK -> hmaFallbackRecapModel
+        RecapModelSlot.FAIR_USE_PRIMARY -> primaryFairUseModel
+        RecapModelSlot.FAIR_USE_FALLBACK -> fallbackFairUseModel
+        RecapModelSlot.SPEAKER_ROSTER -> speakerRosterModel
+    }
+
+    internal fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException ||
+            e is java.io.IOException || e.cause is java.io.IOException
+        ) {
             return true
         }
         if (e is ServerException) {
@@ -256,15 +309,15 @@ class GeminiRecapService {
     }
 
     private suspend fun <T> runWithFallback(
-        primary: GenerativeModel = primaryRecapModel,
-        fallback: GenerativeModel = fallbackRecapModel,
-        block: suspend (GenerativeModel) -> T
+        primarySlot: RecapModelSlot,
+        fallbackSlot: RecapModelSlot,
+        block: suspend (RecapModelSlot) -> T
     ): T {
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+            return withTimeout(primaryTimeoutMs) { block(primarySlot) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+            Log.w(TAG, "Primary model timed out after ${primaryTimeoutMs}ms; falling back", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -273,7 +326,46 @@ class GeminiRecapService {
             }
             Log.w(TAG, "Primary model hit transient error; falling back", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        return withTimeout(fallbackTimeoutMs) { block(fallbackSlot) }
+    }
+
+    private suspend fun streamSlotText(
+        slot: RecapModelSlot,
+        inputContent: Content?,
+        textPrompt: String?,
+        promptSummary: String,
+        keyframeLabels: List<String> = emptyList(),
+        hasDirectMedia: Boolean = false,
+        onChunk: suspend (String) -> Unit
+    ): String {
+        val transport = testTransport
+        if (transport != null) {
+            return transport.streamText(
+                RecapModelRequest(
+                    slot = slot,
+                    modelName = slot.modelName,
+                    promptSummary = promptSummary,
+                    keyframeLabels = keyframeLabels,
+                    hasDirectMedia = hasDirectMedia
+                ),
+                onChunk
+            )
+        }
+        val model = resolveModelForSlot(slot)
+        val buffer = StringBuilder()
+        val flow = if (inputContent != null) {
+            model.generateContentStream(inputContent)
+        } else {
+            model.generateContentStream(requireNotNull(textPrompt))
+        }
+        flow.collect { chunk ->
+            val delta = chunk.text
+            if (!delta.isNullOrEmpty()) {
+                buffer.append(delta)
+                onChunk(delta)
+            }
+        }
+        return buffer.toString()
     }
 
     suspend fun analyzeSpeakerRoster(
@@ -325,17 +417,34 @@ class GeminiRecapService {
             }
         }
 
-        val requestContent = content {
-            quickFrames.forEach { (ts, bmp) ->
-                text("Frame at $ts:")
-                image(bmp)
+        val requestContent: Content? = if (testTransport == null) {
+            content {
+                quickFrames.forEach { (ts, bmp) ->
+                    text("Frame at $ts:")
+                    image(bmp)
+                }
+                text(prompt)
             }
-            text(prompt)
+        } else {
+            null
         }
 
         return try {
             val raw = withTimeout(15_000L) {
-                speakerRosterModel.generateContent(requestContent).text.orEmpty()
+                val transport = testTransport
+                if (transport != null) {
+                    transport.streamText(
+                        RecapModelRequest(
+                            slot = RecapModelSlot.SPEAKER_ROSTER,
+                            modelName = RecapModelSlot.SPEAKER_ROSTER.modelName,
+                            promptSummary = prompt,
+                            keyframeLabels = quickFrames.map { it.first },
+                            hasDirectMedia = false
+                        )
+                    ) {}
+                } else {
+                    speakerRosterModel.generateContent(requireNotNull(requestContent)).text.orEmpty()
+                }
             }
             if (raw.isBlank()) {
                 DetectedSpeakerRoster(voiceCount = subHintCount, characterSummary = subHintSummary)
@@ -403,31 +512,36 @@ class GeminiRecapService {
             is VideoPayload.ChapteredSequence -> error("Handled above")
         }
 
-        val (primaryModel, fallbackModel) = modelsForEngine(config.aiEngine)
+        val (primarySlot, fallbackSlot) = modelSlotsForEngine(config.aiEngine)
         val engineName = config.aiEngine.badgeLabel
+        val keyframeLabels = (payload as? VideoPayload.KeyframeSequence)?.frames?.map { it.first }.orEmpty()
+        val hasDirectMedia = payload is VideoPayload.DirectBytes
 
         val jsonString = runWithFallback(
-            primary = primaryModel,
-            fallback = fallbackModel
-        ) { model ->
+            primarySlot = primarySlot,
+            fallbackSlot = fallbackSlot
+        ) { slot ->
             onStatusProgress("$engineName က ဗီဒီယိုအခန်းများကို ဖတ်နေသည်...", 0, 1, 1)
             val buffer = StringBuilder()
             var emittedFirstText = false
             var lastReportedBeats = 0
             val targetBeats = config.length.targetBeats
-            model.generateContentStream(inputContent).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    buffer.append(delta)
-                    val currentBeats = countCompletedBeatsInStream(buffer, targetBeats)
-                    if (!emittedFirstText || currentBeats > lastReportedBeats) {
-                        emittedFirstText = true
-                        lastReportedBeats = currentBeats
-                        onStatusProgress("$engineName က အပိုင်းများနှင့် စာတန်းများကို ရေးသားနေသည်...", currentBeats, 1, 1)
-                    }
+            streamSlotText(
+                slot = slot,
+                inputContent = inputContent,
+                textPrompt = null,
+                promptSummary = promptText,
+                keyframeLabels = keyframeLabels,
+                hasDirectMedia = hasDirectMedia
+            ) { delta ->
+                buffer.append(delta)
+                val currentBeats = countCompletedBeatsInStream(buffer, targetBeats)
+                if (!emittedFirstText || currentBeats > lastReportedBeats) {
+                    emittedFirstText = true
+                    lastReportedBeats = currentBeats
+                    onStatusProgress("$engineName က အပိုင်းများနှင့် စာတန်းများကို ရေးသားနေသည်...", currentBeats, 1, 1)
                 }
             }
-            buffer.toString()
         }
 
         if (jsonString.isBlank()) {
@@ -517,7 +631,7 @@ class GeminiRecapService {
             }
 
             val engineName = config.aiEngine.badgeLabel
-            val (primaryModel, fallbackModel) = modelsForEngine(config.aiEngine)
+            val (primarySlot, fallbackSlot) = modelSlotsForEngine(config.aiEngine)
             val readStatus = if (chapterCues.isNotEmpty()) {
                 "$engineName · အခန်း ${chapter.chapterIndex}/$totalChapters ($chapterStartLabel-$chapterEndLabel) · စာတန်း ${chapterCues.size} ကြောင်းနှင့် ဖတ်နေသည်..."
             } else {
@@ -525,9 +639,9 @@ class GeminiRecapService {
             }
 
             val chapterJson = runWithFallback(
-                primary = primaryModel,
-                fallback = fallbackModel
-            ) { model ->
+                primarySlot = primarySlot,
+                fallbackSlot = fallbackSlot
+            ) { slot ->
                 onStatusProgress(
                     readStatus,
                     completedBefore,
@@ -537,25 +651,28 @@ class GeminiRecapService {
                 val buffer = StringBuilder()
                 var emittedFirst = false
                 var lastChapterBeats = 0
-                model.generateContentStream(chapterInput).collect { chunk ->
-                    val delta = chunk.text
-                    if (!delta.isNullOrEmpty()) {
-                        buffer.append(delta)
-                        val chapterBeats = countCompletedBeatsInStream(buffer, chapter.targetBeats)
-                        if (!emittedFirst || chapterBeats > lastChapterBeats) {
-                            emittedFirst = true
-                            lastChapterBeats = chapterBeats
-                            val combinedCompleted = (completedBefore + chapterBeats).coerceIn(0, totalTargetBeats)
-                            onStatusProgress(
-                                "$engineName · အခန်း ${chapter.chapterIndex}/$totalChapters ($chapterStartLabel - $chapterEndLabel) ရေးသားနေသည်...",
-                                combinedCompleted,
-                                chapter.chapterIndex,
-                                totalChapters
-                            )
-                        }
+                streamSlotText(
+                    slot = slot,
+                    inputContent = chapterInput,
+                    textPrompt = null,
+                    promptSummary = chapterPrompt,
+                    keyframeLabels = chapter.frames.map { it.first },
+                    hasDirectMedia = false
+                ) { delta ->
+                    buffer.append(delta)
+                    val chapterBeats = countCompletedBeatsInStream(buffer, chapter.targetBeats)
+                    if (!emittedFirst || chapterBeats > lastChapterBeats) {
+                        emittedFirst = true
+                        lastChapterBeats = chapterBeats
+                        val combinedCompleted = (completedBefore + chapterBeats).coerceIn(0, totalTargetBeats)
+                        onStatusProgress(
+                            "$engineName · အခန်း ${chapter.chapterIndex}/$totalChapters ($chapterStartLabel - $chapterEndLabel) ရေးသားနေသည်...",
+                            combinedCompleted,
+                            chapter.chapterIndex,
+                            totalChapters
+                        )
                     }
                 }
-                buffer.toString()
             }
 
             if (chapterJson.isBlank()) {
@@ -692,7 +809,7 @@ class GeminiRecapService {
         """.trimIndent()
     }
 
-    private fun normalizeChapterBeats(
+    internal fun normalizeChapterBeats(
         beats: List<RecapBeat>,
         chapterStartMs: Long,
         chapterEndMs: Long
@@ -701,7 +818,22 @@ class GeminiRecapService {
         val safeEnd = chapterEndMs.coerceAtLeast(chapterStartMs + beats.size * 500L)
         val minStep = 400L
 
-        val parsedTokens = beats.map { parseBeatRangeTokensMs(it.timecode) }
+        val rawTokens = beats.map { parseBeatRangeTokensMs(it.timecode) }
+        val chapterSpan = (safeEnd - chapterStartMs).coerceAtLeast(1_000L)
+        val maxParsed = rawTokens.flatMap { listOfNotNull(it?.first, it?.second) }.maxOrNull()
+        val isChapterRelative = chapterStartMs > 0L &&
+            maxParsed != null &&
+            maxParsed < chapterStartMs &&
+            maxParsed <= chapterSpan + 20_000L
+
+        val parsedTokens = if (isChapterRelative) {
+            rawTokens.map { pair ->
+                pair?.let { (s, e) -> (s + chapterStartMs) to e?.let { it + chapterStartMs } }
+            }
+        } else {
+            rawTokens
+        }
+
         var cursorMs = chapterStartMs
         val lastIdx = beats.lastIndex
 
@@ -735,7 +867,16 @@ class GeminiRecapService {
             }
 
             cursorMs = endMs
-            beat.copy(timecode = "${formatMsLabel(startMs)} - ${formatMsLabel(endMs)}")
+            val normalizedTc = "${formatMsLabel(startMs)} - ${formatMsLabel(endMs)}"
+            val resolvedSourceTc = if (isChapterRelative) {
+                normalizedTc
+            } else {
+                beat.sourceTimecode.ifBlank { normalizedTc }
+            }
+            beat.copy(
+                timecode = normalizedTc,
+                sourceTimecode = resolvedSourceTc
+            )
         }
     }
 
@@ -747,7 +888,7 @@ class GeminiRecapService {
         return matches[0] to matches.getOrNull(1)
     }
 
-    private fun normalizeChapterSubtitles(
+    internal fun normalizeChapterSubtitles(
         rawSubs: List<SubtitleCue>,
         fallbackBeats: List<RecapBeat>,
         chapterStartMs: Long,
@@ -755,8 +896,22 @@ class GeminiRecapService {
     ): List<SubtitleCue> {
         val span = (chapterEndMs - chapterStartMs).coerceAtLeast(2_000L)
         if (rawSubs.isNotEmpty()) {
-            val step = span / rawSubs.size.coerceAtLeast(1)
-            return rawSubs.mapIndexed { idx, cue ->
+            val maxRaw = rawSubs.maxOf { maxOf(it.startMs, it.endMs) }
+            val isChapterRelative = chapterStartMs > 0L &&
+                maxRaw < chapterStartMs &&
+                maxRaw <= span + 20_000L
+            val shiftedSubs = if (isChapterRelative) {
+                rawSubs.map { cue ->
+                    cue.copy(
+                        startMs = cue.startMs + chapterStartMs,
+                        endMs = cue.endMs + chapterStartMs
+                    )
+                }
+            } else {
+                rawSubs
+            }
+            val step = span / shiftedSubs.size.coerceAtLeast(1)
+            return shiftedSubs.mapIndexed { idx, cue ->
                 val rawStart = cue.startMs
                 val inRange = rawStart in chapterStartMs until chapterEndMs
                 val start = if (inRange) rawStart else (chapterStartMs + idx * step)
@@ -768,11 +923,37 @@ class GeminiRecapService {
                 cue.copy(startMs = start, endMs = end)
             }
         }
-        val step = span / fallbackBeats.size.coerceAtLeast(1)
-        return fallbackBeats.mapIndexed { idx, beat ->
-            val start = chapterStartMs + idx * step
-            val end = (start + step).coerceAtMost(chapterEndMs).coerceAtLeast(start + 800L)
-            SubtitleCue(startMs = start, endMs = end, text = beat.narration)
+        return deriveSubtitlesFromBeatTimecodes(
+            beats = fallbackBeats,
+            rangeStartMs = chapterStartMs,
+            rangeEndMs = chapterEndMs
+        )
+    }
+
+    private fun deriveSubtitlesFromBeatTimecodes(
+        beats: List<RecapBeat>,
+        rangeStartMs: Long,
+        rangeEndMs: Long
+    ): List<SubtitleCue> {
+        if (beats.isEmpty()) return emptyList()
+        val safeEnd = rangeEndMs.coerceAtLeast(rangeStartMs + beats.size * 800L)
+        val span = (safeEnd - rangeStartMs).coerceAtLeast(2_000L)
+        val step = span / beats.size.coerceAtLeast(1)
+        var cursor = rangeStartMs
+        return beats.mapIndexedNotNull { idx, beat ->
+            val text = beat.narration.trim()
+            if (text.isEmpty()) return@mapIndexedNotNull null
+            val parsed = parseBeatRangeTokensMs(beat.sourceTimecode.ifBlank { beat.timecode })
+            val defaultStart = (rangeStartMs + idx * step).coerceAtLeast(cursor)
+            val start = (parsed?.first ?: defaultStart).coerceIn(cursor, (safeEnd - 500L).coerceAtLeast(cursor))
+            val defaultEnd = (start + step).coerceAtMost(safeEnd).coerceAtLeast(start + 800L)
+            val nextStart = beats.getOrNull(idx + 1)
+                ?.let { parseBeatRangeTokensMs(it.sourceTimecode.ifBlank { it.timecode })?.first }
+                ?.takeIf { it > start + 400L }
+            val end = (parsed?.second?.takeIf { it > start + 400L } ?: nextStart ?: defaultEnd)
+                .coerceIn(start + 400L, safeEnd)
+            cursor = end
+            SubtitleCue(startMs = start, endMs = end, text = text)
         }
     }
 
@@ -795,39 +976,37 @@ class GeminiRecapService {
         onStatusProgress: (String) -> Unit
     ): GeneratedRecap {
         val currentJson = serializeRecapToPromptJson(current)
-        val (primaryModel, fallbackModel) = modelsForEngine(aiEngine)
+        val (primarySlot, fallbackSlot) = modelSlotsForEngine(aiEngine)
         val engineName = aiEngine.badgeLabel
         val refinePrompt = """
             ${buildEngineDirective(aiEngine)}
             Refine both the voiceover script beats and the timecoded subtitles in the following JSON based on this instruction:
             "$instruction"
 
-            Keep the JSON schema identical, preserve accurate timecodes, and update both beats and subtitles consistently.
+            Keep the JSON schema identical, preserve accurate timecodes and sourceTimecode anchors, and update both beats and subtitles consistently.
 
             Current recap JSON:
             $currentJson
         """.trimIndent()
 
         val jsonString = runWithFallback(
-            primary = primaryModel,
-            fallback = fallbackModel
-        ) { model ->
+            primarySlot = primarySlot,
+            fallbackSlot = fallbackSlot
+        ) { slot ->
             onStatusProgress("$engineName ဖြင့် ပြန်လည်ပြင်ဆင်နေသည်...")
-            val buffer = StringBuilder()
-            model.generateContentStream(refinePrompt).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    buffer.append(delta)
-                }
-            }
-            buffer.toString()
+            streamSlotText(
+                slot = slot,
+                inputContent = null,
+                textPrompt = refinePrompt,
+                promptSummary = refinePrompt
+            ) {}
         }
 
         if (jsonString.isBlank()) {
             throw IllegalStateException("AI returned an empty refinement response.")
         }
 
-        return parseRecapJson(
+        val parsed = parseRecapJson(
             jsonString = jsonString,
             videoName = current.videoName,
             videoUri = current.videoUri,
@@ -835,6 +1014,47 @@ class GeminiRecapService {
             tone = current.tone,
             length = current.length,
             existingId = current.id
+        )
+        if (parsed.beats.isEmpty() && parsed.subtitles.isEmpty()) {
+            throw IllegalStateException("AI returned an incomplete refined script. Please try again.")
+        }
+
+        val ensuredBeats = if (parsed.beats.isNotEmpty()) {
+            parsed.beats.mapIndexed { idx, beat ->
+                val inheritedSource = current.beats.getOrNull(idx)?.let {
+                    it.sourceTimecode.ifBlank { it.timecode }
+                }.orEmpty()
+                val preservedSource = when {
+                    beat.sourceTimecode.isNotBlank() && beat.sourceTimecode != beat.timecode -> beat.sourceTimecode
+                    inheritedSource.isNotBlank() -> inheritedSource
+                    else -> beat.sourceTimecode.ifBlank { beat.timecode }
+                }
+                beat.copy(sourceTimecode = preservedSource)
+            }
+        } else {
+            parsed.subtitles.mapIndexed { idx, cue ->
+                val tc = "${formatMsLabel(cue.startMs)} - ${formatMsLabel(cue.endMs)}"
+                RecapBeat(
+                    timecode = tc,
+                    visualCue = "Scene ${idx + 1}",
+                    narration = cue.text,
+                    sourceTimecode = tc
+                )
+            }
+        }
+
+        val maxSubEnd = parsed.subtitles.maxOfOrNull { it.endMs }
+            ?: current.subtitles.maxOfOrNull { it.endMs }
+            ?: (ensuredBeats.size * 6_000L).coerceAtLeast(10_000L)
+        val ensuredSubs = parsed.subtitles.ifEmpty {
+            deriveSubtitlesFromBeatTimecodes(ensuredBeats, 0L, maxSubEnd)
+        }
+
+        return parsed.copy(
+            openingHook = parsed.openingHook.ifBlank { ensuredBeats.firstOrNull()?.narration.orEmpty() },
+            beats = ensuredBeats,
+            subtitles = ensuredSubs,
+            createdAt = current.createdAt
         )
     }
 
@@ -869,15 +1089,25 @@ class GeminiRecapService {
         """.trimIndent()
 
         val jsonStr = runWithFallback(
-            primary = primaryFairUseModel,
-            fallback = fallbackFairUseModel
-        ) { model ->
-            model.generateContent(prompt).text.orEmpty()
+            primarySlot = RecapModelSlot.FAIR_USE_PRIMARY,
+            fallbackSlot = RecapModelSlot.FAIR_USE_FALLBACK
+        ) { slot ->
+            streamSlotText(
+                slot = slot,
+                inputContent = null,
+                textPrompt = prompt,
+                promptSummary = prompt
+            ) {}
         }
         if (jsonStr.isBlank()) {
             throw IllegalStateException("Fair Use generator returned an empty response.")
         }
-        val obj = JSONObject(jsonStr)
+        val normalizedJson = sanitizeTrailingCommas(extractJsonCandidate(jsonStr) ?: jsonStr)
+        val obj = try {
+            JSONObject(normalizedJson)
+        } catch (e: Exception) {
+            throw IllegalStateException("Fair Use generator returned invalid JSON. Please retry.", e)
+        }
         val tagsArray = obj.optJSONArray("hashtags") ?: JSONArray()
         val tags = (0 until tagsArray.length()).mapNotNull { idx ->
             tagsArray.optString(idx).trim().takeIf { it.isNotEmpty() }
@@ -945,38 +1175,56 @@ class GeminiRecapService {
 
         val durationMs = video.durationMs.coerceAtLeast(10_000L)
 
-        // 1. Try fenced JSON or raw JSON object
+        // 1. Try fenced JSON or raw JSON object cleanly without leaking broken JSON syntax into voice lines
+        val looksLikeJson = cleaned.startsWith("{") ||
+            cleaned.contains("```json", ignoreCase = true) ||
+            (cleaned.contains("\"beats\"") && cleaned.contains(":")) ||
+            (cleaned.contains("\"subtitles\"") && cleaned.contains(":"))
         val candidateJson = extractJsonCandidate(cleaned)
         if (candidateJson != null) {
-            runCatching {
-                val parsed = parseRecapJson(
-                    jsonString = candidateJson,
+            val sanitized = sanitizeTrailingCommas(candidateJson)
+            val parsedResult = runCatching {
+                parseRecapJson(
+                    jsonString = sanitized,
                     videoName = video.displayName,
                     videoUri = video.uriString,
                     outputLanguage = config.outputLanguage,
                     tone = config.tone,
                     length = config.length
                 )
-                if (parsed.beats.isNotEmpty() || parsed.subtitles.isNotEmpty()) {
-                    val ensuredBeats = parsed.beats.ifEmpty {
-                        parsed.subtitles.mapIndexed { idx, cue ->
-                            RecapBeat(
-                                timecode = "${formatMsLabel(cue.startMs)} - ${formatMsLabel(cue.endMs)}",
-                                visualCue = "Part ${idx + 1}",
-                                narration = cue.text
-                            )
-                        }
-                    }
-                    val ensuredSubs = parsed.subtitles.ifEmpty {
-                        buildEvenSubtitlesFromLines(ensuredBeats.map { it.narration }, durationMs)
-                    }
-                    return parsed.copy(
-                        beats = ensuredBeats,
-                        subtitles = ensuredSubs,
-                        estimatedDuration = formatMsLabel(durationMs)
-                    )
-                }
             }
+            val parsed = parsedResult.getOrNull()
+            if (parsed != null && (parsed.beats.isNotEmpty() || parsed.subtitles.isNotEmpty())) {
+                val ensuredBeats = parsed.beats.ifEmpty {
+                    parsed.subtitles.mapIndexed { idx, cue ->
+                        val tc = "${formatMsLabel(cue.startMs)} - ${formatMsLabel(cue.endMs)}"
+                        RecapBeat(
+                            timecode = tc,
+                            visualCue = "Part ${idx + 1}",
+                            narration = cue.text,
+                            sourceTimecode = tc
+                        )
+                    }
+                }
+                val ensuredSubs = parsed.subtitles.ifEmpty {
+                    deriveSubtitlesFromBeatTimecodes(ensuredBeats, 0L, durationMs)
+                }
+                return parsed.copy(
+                    openingHook = parsed.openingHook.ifBlank { ensuredBeats.firstOrNull()?.narration.orEmpty() },
+                    beats = ensuredBeats,
+                    subtitles = ensuredSubs,
+                    estimatedDuration = formatMsLabel(durationMs)
+                )
+            }
+            if (looksLikeJson) {
+                throw IllegalArgumentException(
+                    "Invalid or incomplete JSON in manual answer. Please paste valid recap JSON or numbered lines."
+                )
+            }
+        } else if (looksLikeJson) {
+            throw IllegalArgumentException(
+                "Incomplete JSON detected in manual answer. Please copy the full JSON output and retry."
+            )
         }
 
         // 2. Parse timestamped lines or numbered / plain paragraph lines
@@ -1099,23 +1347,15 @@ class GeminiRecapService {
         return null
     }
 
+    private fun sanitizeTrailingCommas(rawJson: String): String =
+        rawJson.replace(Regex(",\\s*([}\\]])"), "$1").trim()
+
     private fun parseCompactTimestampMs(raw: String): Long? {
         val parts = raw.trim().split(':').map { it.toLongOrNull() ?: return null }
         return when (parts.size) {
             2 -> (parts[0] * 60_000L) + (parts[1] * 1_000L)
             3 -> (parts[0] * 3_600_000L) + (parts[1] * 60_000L) + (parts[2] * 1_000L)
             else -> null
-        }
-    }
-
-    private fun buildEvenSubtitlesFromLines(lines: List<String>, durationMs: Long): List<SubtitleCue> {
-        if (lines.isEmpty()) return emptyList()
-        val safeDur = durationMs.coerceAtLeast(lines.size * 1_000L)
-        val step = safeDur / lines.size.coerceAtLeast(1)
-        return lines.mapIndexed { idx, line ->
-            val start = idx * step
-            val end = ((idx + 1) * step).coerceAtMost(safeDur).coerceAtLeast(start + 800L)
-            SubtitleCue(startMs = start, endMs = end, text = line)
         }
     }
 
@@ -1183,7 +1423,12 @@ class GeminiRecapService {
         length: RecapLength,
         existingId: Long = 0L
     ): GeneratedRecap {
-        val json = JSONObject(jsonString)
+        val normalized = sanitizeTrailingCommas(extractJsonCandidate(jsonString) ?: jsonString)
+        val json = try {
+            JSONObject(normalized)
+        } catch (e: Exception) {
+            throw IllegalStateException("AI response JSON was incomplete or malformed. Please retry.", e)
+        }
         val title = json.optString("title").ifBlank { videoName }
         val estimatedDuration = json.optString("estimatedDuration").ifBlank { "1m 30s" }
         val openingHook = json.optString("openingHook")
@@ -1197,10 +1442,13 @@ class GeminiRecapService {
         val beatsArray = json.optJSONArray("beats") ?: JSONArray()
         val beats = (0 until beatsArray.length()).mapNotNull { idx ->
             val obj = beatsArray.optJSONObject(idx) ?: return@mapNotNull null
+            val timecode = obj.optString("timecode").ifBlank { "00:00" }
+            val sourceTimecode = obj.optString("sourceTimecode").ifBlank { timecode }
             RecapBeat(
-                timecode = obj.optString("timecode").ifBlank { "00:00" },
+                timecode = timecode,
                 visualCue = obj.optString("visualCue"),
-                narration = obj.optString("narration")
+                narration = obj.optString("narration"),
+                sourceTimecode = sourceTimecode
             )
         }
 
@@ -1242,6 +1490,7 @@ class GeminiRecapService {
             beatsArray.put(
                 JSONObject().apply {
                     put("timecode", beat.timecode)
+                    put("sourceTimecode", beat.sourceTimecode.ifBlank { beat.timecode })
                     put("visualCue", beat.visualCue)
                     put("narration", beat.narration)
                 }

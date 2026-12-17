@@ -1,5 +1,6 @@
 package com.example.data.remote
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -10,7 +11,6 @@ import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.NoCredentialException
-import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -88,13 +88,29 @@ class FirebaseAuthManager {
         awaitClose { auth.removeAuthStateListener(listener) }
     }
 
+    @SuppressLint("DiscouragedApi")
+    private fun resolveDefaultWebClientId(context: Context): String? {
+        // Look up dynamically so clean CI builds without google-services.json still compile;
+        // res/raw/keep.xml retains @string/default_web_client_id during R8 resource shrinking.
+        val resId = context.resources.getIdentifier(
+            "default_web_client_id",
+            "string",
+            context.packageName
+        )
+        if (resId == 0) return null
+        return runCatching {
+            context.getString(resId).trim().takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
     suspend fun attemptAutoSignIn(context: Context): AuthUserProfile? {
         auth.currentUser?.let { return it.toAuthUserProfile() }
         val activity = context.findActivity() ?: return null
+        val serverClientId = resolveDefaultWebClientId(activity) ?: return null
         val credentialManager = CredentialManager.create(activity)
         val googleIdOption = GetGoogleIdOption.Builder()
             .setFilterByAuthorizedAccounts(true)
-            .setServerClientId(activity.getString(R.string.default_web_client_id))
+            .setServerClientId(serverClientId)
             .setAutoSelectEnabled(true)
             .build()
         val request = GetCredentialRequest.Builder()
@@ -129,10 +145,12 @@ class FirebaseAuthManager {
     suspend fun signInWithGoogle(context: Context): GoogleSignInOutcome {
         val activity = context.findActivity()
             ?: return GoogleSignInOutcome.Failure("Unable to locate foreground Activity for Google Sign-In.")
+        val serverClientId = resolveDefaultWebClientId(activity)
+            ?: return GoogleSignInOutcome.Failure(
+                "Google Sign-In is not configured in this build (missing google-services.json)."
+            )
         val credentialManager = CredentialManager.create(activity)
-        val signInOption = GetSignInWithGoogleOption.Builder(
-            activity.getString(R.string.default_web_client_id)
-        ).build()
+        val signInOption = GetSignInWithGoogleOption.Builder(serverClientId).build()
         val request = GetCredentialRequest.Builder()
             .addCredentialOption(signInOption)
             .build()

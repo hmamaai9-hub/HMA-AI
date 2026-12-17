@@ -109,10 +109,22 @@ sealed interface PendingProjectSwitch {
     ) : PendingProjectSwitch
 }
 
-class HmaViewModel(application: Application) : AndroidViewModel(application) {
+class HmaViewModel internal constructor(
+    application: Application,
+    private val ttsServiceOverride: GeminiTtsService? = null,
+    private val geminiServiceOverride: GeminiRecapService? = null,
+    private val payloadPreparerOverride: (suspend (VideoSelection, RecapLength) -> com.example.ai.VideoPayload)? = null
+) : AndroidViewModel(application) {
+
+    constructor(application: Application) : this(
+        application = application,
+        ttsServiceOverride = null,
+        geminiServiceOverride = null,
+        payloadPreparerOverride = null
+    )
 
     private val videoProcessor = VideoProcessor(application)
-    private val ttsService = GeminiTtsService(application)
+    private val ttsService = ttsServiceOverride ?: GeminiTtsService(application)
     private val media3Exporter = Media3VideoExporter(application)
     private val preferencesRepo = UserPreferencesRepository(application)
     private val db = AppDatabase.getInstance(application)
@@ -122,7 +134,7 @@ class HmaViewModel(application: Application) : AndroidViewModel(application) {
         recapDao = db.recapDao(),
         audioClipDao = db.audioClipDao(),
         exportedVideoDao = db.exportedVideoDao(),
-        geminiService = GeminiRecapService()
+        geminiService = geminiServiceOverride ?: GeminiRecapService()
     )
 
     private val _googleAuthState = MutableStateFlow(GoogleAuthUiState())
@@ -1181,10 +1193,16 @@ class HmaViewModel(application: Application) : AndroidViewModel(application) {
         speakerScanJob?.cancel()
         speakerScanJob = viewModelScope.launch {
             try {
-                val quickFrames = videoProcessor.extractQuickRosterFrames(
-                    uri = video.uriString.toUri(),
-                    durationMs = video.durationMs
-                )
+                val quickFrames = if (payloadPreparerOverride != null) {
+                    emptyList()
+                } else {
+                    runCatching {
+                        videoProcessor.extractQuickRosterFrames(
+                            uri = video.uriString.toUri(),
+                            durationMs = video.durationMs
+                        )
+                    }.getOrDefault(emptyList())
+                }
                 val result = recapRepository.analyzeSpeakerRoster(
                     video = video,
                     quickFrames = quickFrames,
@@ -1280,7 +1298,8 @@ class HmaViewModel(application: Application) : AndroidViewModel(application) {
                 startedAtMs = startedAt
             )
             try {
-                val payload = videoProcessor.preparePayload(video, config.length)
+                val payload = payloadPreparerOverride?.invoke(video, config.length)
+                    ?: videoProcessor.preparePayload(video, config.length)
                 val engineLabel = config.aiEngine.badgeLabel
                 val connectMsg = if (uiLanguage.value == AppUiLanguage.BURMESE) {
                     "$engineLabel က အပိုင်း 1-$targetParts ၏ အခန်းများကို ဖတ်နေသည်..."
@@ -1449,15 +1468,47 @@ class HmaViewModel(application: Application) : AndroidViewModel(application) {
             existing?.beats ?: emptyList()
         }
 
-        val subtitles = if (lines.isNotEmpty()) {
-            val stepMs = durationMs / lines.size.coerceAtLeast(1)
-            lines.mapIndexed { idx, line ->
-                val startMs = idx * stepMs
-                val endMs = ((idx + 1) * stepMs).coerceAtMost(durationMs).coerceAtLeast(startMs + 800L)
-                SubtitleCue(startMs = startMs, endMs = endMs, text = line)
+        val previousLines = getVoiceLinesForRecap(existing)
+        val preserved = remapLineAudioForEditedLines(
+            oldLines = previousLines,
+            oldMap = _batchVoiceState.value.lineAudioMap,
+            newLines = lines
+        )
+
+        val subtitles = when {
+            lines.isNotEmpty() && preserved.isNotEmpty() -> {
+                SubtitleTimelineSyncer.buildSyncedSubtitlesFromVoicesOrScript(
+                    lines = lines,
+                    lineAudioMap = preserved,
+                    voiceSpeedMap = _voiceSpeedMap.value,
+                    fallbackSpeed = playbackSpeed.value,
+                    fallbackVideoDurationMs = durationMs,
+                    splitLongLines = true
+                )
             }
-        } else {
-            existing?.subtitles ?: emptyList()
+            lines.isNotEmpty() && beats.size == lines.size -> {
+                val ranges = SubtitleTimelineSyncer.parseSequentialSourceRangesMs(beats, durationMs)
+                lines.mapIndexed { idx, line ->
+                    val (startMs, endMs) = ranges.getOrElse(idx) {
+                        val stepMs = durationMs / lines.size.coerceAtLeast(1)
+                        (idx * stepMs) to (((idx + 1) * stepMs).coerceAtMost(durationMs))
+                    }
+                    SubtitleCue(
+                        startMs = startMs,
+                        endMs = endMs.coerceAtLeast(startMs + 800L),
+                        text = line
+                    )
+                }
+            }
+            lines.isNotEmpty() -> {
+                val stepMs = durationMs / lines.size.coerceAtLeast(1)
+                lines.mapIndexed { idx, line ->
+                    val startMs = idx * stepMs
+                    val endMs = ((idx + 1) * stepMs).coerceAtMost(durationMs).coerceAtLeast(startMs + 800L)
+                    SubtitleCue(startMs = startMs, endMs = endMs, text = line)
+                }
+            }
+            else -> existing?.subtitles ?: emptyList()
         }
 
         val updated = GeneratedRecap(
@@ -1475,13 +1526,6 @@ class HmaViewModel(application: Application) : AndroidViewModel(application) {
             subtitles = subtitles,
             closingCta = existing?.closingCta.orEmpty(),
             createdAt = existing?.createdAt ?: System.currentTimeMillis()
-        )
-
-        val previousLines = getVoiceLinesForRecap(existing)
-        val preserved = remapLineAudioForEditedLines(
-            oldLines = previousLines,
-            oldMap = _batchVoiceState.value.lineAudioMap,
-            newLines = lines
         )
 
         viewModelScope.launch {
@@ -1593,7 +1637,7 @@ class HmaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun restoreSavedVoiceClipsForRecap(recap: GeneratedRecap): Map<Int, GeneratedAudioClip> {
+    internal suspend fun restoreSavedVoiceClipsForRecap(recap: GeneratedRecap): Map<Int, GeneratedAudioClip> {
         val lines = getVoiceLinesForRecap(recap)
         if (lines.isEmpty()) return emptyMap()
         val allSavedClips = runCatching { recapRepository.audioClips.first() }.getOrDefault(emptyList())

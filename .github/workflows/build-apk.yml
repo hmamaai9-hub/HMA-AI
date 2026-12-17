@@ -73,6 +73,20 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+      - name: Prepare optional Firebase google-services.json
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ ! -f app/google-services.json ] && [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            if printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '[:space:]' | base64 -d > app/google-services.json; then
+              echo "CREATED_GOOGLE_SERVICES=true" >> "$GITHUB_ENV"
+              echo "Decoded app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret."
+            else
+              rm -f app/google-services.json
+              echo "::warning::Failed to decode GOOGLE_SERVICES_JSON_BASE64; continuing in missing-google-services passthrough mode."
+            fi
+          fi
+
       - name: Run tests, Android Lint, and build Debug APK
         run: |
           ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug \
@@ -212,6 +226,10 @@ jobs:
               --generate-notes
           fi
 
-      - name: Clean up temporary keystores
+      - name: Clean up temporary credentials
         if: always()
-        run: rm -f "${RUNNER_TEMP}/upload-keystore.jks" debug.keystore
+        run: |
+          rm -f "${RUNNER_TEMP}/upload-keystore.jks" debug.keystore
+          if [ "${CREATED_GOOGLE_SERVICES}" = "true" ]; then
+            rm -f app/google-services.json
+          fi

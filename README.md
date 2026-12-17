@@ -65,6 +65,7 @@ Open **GitHub Repository > Settings > Secrets and variables > Actions > New repo
 | `RELEASE_KEYSTORE_BASE64` | Base64 string of `my-upload-key.jks` |
 | `STORE_PASSWORD` | Your keystore password |
 | `KEY_PASSWORD` | Your `upload` key password |
+| `GOOGLE_SERVICES_JSON_BASE64` *(Optional)* | Base64 string of `app/google-services.json` if excluded from Git (for Google Sign-In / Firebase in CI builds) |
 
 ### 4. Register Release Key Fingerprints in Firebase Console
 For **Google Sign-In**, **Firestore Cloud Sync**, and **Firebase App Check** to work in signed **Release** APKs:

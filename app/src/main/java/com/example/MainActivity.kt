@@ -118,6 +118,10 @@ class MainActivity : ComponentActivity() {
         val splashScreen = installSplashScreen()
         super.onCreate(savedInstanceState)
 
+        // Configure Firebase App Check strictly before UI, ViewModels, or Firebase operations.
+        configureAppCheck(this, intent)
+        captureSharedIntent(intent)
+
         splashScreen.setKeepOnScreenCondition { !hmaViewModel.isStartupReady.value }
         splashScreen.setOnExitAnimationListener { splashProvider ->
             val splashView = splashProvider.view
@@ -132,10 +136,6 @@ class MainActivity : ComponentActivity() {
                 start()
             }
         }
-
-        // Configure Firebase App Check before UI, ViewModels, or Firebase operations.
-        configureAppCheck(this, intent)
-        captureSharedIntent(intent)
 
         enableEdgeToEdge()
 

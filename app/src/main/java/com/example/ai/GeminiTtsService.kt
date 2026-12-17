@@ -36,7 +36,7 @@ import java.security.MessageDigest
 
 private const val TAG = "GeminiTtsService"
 private const val TTS_MODEL = "gemini-3.1-flash-tts-preview"
-private const val TTS_TIMEOUT_MS = 45_000L
+private const val TTS_TIMEOUT_MS = 22_000L
 private const val TTS_MAX_CHUNK_CHARS = 850
 private const val TTS_RETRY_ATTEMPTS = 2
 private const val MAX_PREVIEW_CHARS = 220
@@ -84,7 +84,42 @@ private data class MasteredWavResult(
     val allowCache: Boolean
 )
 
-class GeminiTtsService(private val context: Context) {
+internal interface TtsBackendDelegate {
+    suspend fun synthesizeGeminiAudio(
+        chunkText: String,
+        prompt: String,
+        persona: VoicePersona,
+        engineMode: AiEngineMode
+    ): Pair<ByteArray, String>
+
+    suspend fun synthesizeEdgeNeuralPcm(
+        chunkText: String,
+        persona: VoicePersona,
+        engineMode: AiEngineMode
+    ): DecodedMonoAudio
+
+    suspend fun synthesizeBackupBurmesePcm(
+        chunkText: String
+    ): DecodedMonoAudio
+
+    suspend fun synthesizeOfflinePcm(
+        chunkText: String,
+        persona: VoicePersona
+    ): DecodedMonoAudio
+}
+
+class GeminiTtsService internal constructor(
+    private val context: Context,
+    private val backendOverride: TtsBackendDelegate? = null,
+    private val durationReaderOverride: ((File) -> Long)? = null,
+    private val chunkTimeoutMs: Long = TTS_TIMEOUT_MS
+) {
+    constructor(context: Context) : this(
+        context = context,
+        backendOverride = null,
+        durationReaderOverride = null,
+        chunkTimeoutMs = TTS_TIMEOUT_MS
+    )
 
     private val edgeNeuralProvider by lazy { EdgeNeuralTtsProvider(context) }
     private val offlineTtsProvider by lazy { AndroidOfflineTtsProvider(context) }
@@ -221,8 +256,8 @@ class GeminiTtsService(private val context: Context) {
                         inheritedQuotaFallback = true
                     )
                 }
-                isNetworkOrOfflineError(e) -> {
-                    Log.w(TAG, "Gemini TTS offline/network error; attempting Free/Offline fallback", e)
+                isNetworkOrOfflineError(e) || isTransientTtsFailure(e) -> {
+                    Log.w(TAG, "Gemini TTS transient/offline error; attempting Free/Offline fallback", e)
                     val freeTarget = requestedPersona.freeFallback()
                     synthesizeFreeWithOfflineFallback(
                         conditionedText = conditionedText,
@@ -303,7 +338,7 @@ class GeminiTtsService(private val context: Context) {
                 provider = TtsSourceProvider.ONLINE_BACKUP_FREE,
                 effectivePersona = freePersona,
                 fallbackReason = if (inheritedQuotaFallback) TtsFallbackReason.QUOTA_EXCEEDED else null,
-                allowCache = true
+                allowCache = false
             )
         } catch (e: CancellationException) {
             if (e is TimeoutCancellationException) {
@@ -336,7 +371,8 @@ class GeminiTtsService(private val context: Context) {
 
         for ((chunkIdx, chunkText) in chunks.withIndex()) {
             currentCoroutineContext().ensureActive()
-            val decoded = edgeNeuralProvider.synthesizeBackupBurmeseToMonoPcm(chunkText)
+            val decoded = backendOverride?.synthesizeBackupBurmesePcm(chunkText)
+                ?: edgeNeuralProvider.synthesizeBackupBurmeseToMonoPcm(chunkText)
             if (decoded.samples.isNotEmpty()) {
                 if (monoSegments.isEmpty()) {
                     targetSampleRate = decoded.sampleRate
@@ -382,7 +418,11 @@ class GeminiTtsService(private val context: Context) {
 
         for ((chunkIdx, chunkText) in chunks.withIndex()) {
             currentCoroutineContext().ensureActive()
-            val decoded = edgeNeuralProvider.synthesizeToMonoPcm(
+            val decoded = backendOverride?.synthesizeEdgeNeuralPcm(
+                chunkText = chunkText,
+                persona = persona,
+                engineMode = engineMode
+            ) ?: edgeNeuralProvider.synthesizeToMonoPcm(
                 text = chunkText,
                 persona = persona,
                 engineMode = engineMode
@@ -432,7 +472,10 @@ class GeminiTtsService(private val context: Context) {
 
         for ((chunkIdx, chunkText) in chunks.withIndex()) {
             currentCoroutineContext().ensureActive()
-            val decoded = offlineTtsProvider.synthesizeToMonoPcm(
+            val decoded = backendOverride?.synthesizeOfflinePcm(
+                chunkText = chunkText,
+                persona = persona
+            ) ?: offlineTtsProvider.synthesizeToMonoPcm(
                 text = chunkText,
                 persona = persona
             )
@@ -478,13 +521,17 @@ class GeminiTtsService(private val context: Context) {
         persona: VoicePersona,
         engineMode: AiEngineMode
     ): ByteArray {
-        val model = Firebase.ai.generativeModel(
-            modelName = TTS_MODEL,
-            generationConfig = generationConfig {
-                responseModalities = listOf(ResponseModality.AUDIO)
-                speechConfig = SpeechConfig(Voice(persona.geminiVoiceName))
-            }
-        )
+        val model: GenerativeModel? = if (backendOverride == null) {
+            Firebase.ai.generativeModel(
+                modelName = TTS_MODEL,
+                generationConfig = generationConfig {
+                    responseModalities = listOf(ResponseModality.AUDIO)
+                    speechConfig = SpeechConfig(Voice(persona.geminiVoiceName))
+                }
+            )
+        } else {
+            null
+        }
 
         val chunks = splitLongNarrationChunks(conditionedText, TTS_MAX_CHUNK_CHARS)
         val monoSegments = mutableListOf<DoubleArray>()
@@ -494,7 +541,13 @@ class GeminiTtsService(private val context: Context) {
             currentCoroutineContext().ensureActive()
             val prompt = buildTtsPrompt(chunkText = chunkText, persona = persona, engineMode = engineMode)
 
-            val (rawBytes, mime) = synthesizeChunkWithRetry(model, prompt)
+            val (rawBytes, mime) = synthesizeChunkWithRetry(
+                model = model,
+                prompt = prompt,
+                chunkText = chunkText,
+                persona = persona,
+                engineMode = engineMode
+            )
             val hintRate = RATE_REGEX.find(mime)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 24_000
             val parsed = if (mime.contains("wav") || isRiffWave(rawBytes)) {
                 parseWavPcm(rawBytes, hintRate)
@@ -631,23 +684,30 @@ class GeminiTtsService(private val context: Context) {
 
     @OptIn(PublicPreviewAPI::class)
     private suspend fun synthesizeChunkWithRetry(
-        model: GenerativeModel,
-        prompt: String
+        model: GenerativeModel?,
+        prompt: String,
+        chunkText: String,
+        persona: VoicePersona,
+        engineMode: AiEngineMode
     ): Pair<ByteArray, String> {
         var lastError: Exception? = null
-        val retryDelaysMs = longArrayOf(1_500L, 3_500L)
+        val retryDelaysMs = longArrayOf(1_000L)
 
         for (attempt in 0 until TTS_RETRY_ATTEMPTS) {
             currentCoroutineContext().ensureActive()
             try {
-                val response = withTimeout(TTS_TIMEOUT_MS) {
-                    model.generateContent(prompt)
+                return withTimeout(chunkTimeoutMs) {
+                    val override = backendOverride
+                    if (override != null) {
+                        override.synthesizeGeminiAudio(chunkText, prompt, persona, engineMode)
+                    } else {
+                        val response = requireNotNull(model).generateContent(prompt)
+                        val audioPart = response.inlineDataParts.firstOrNull {
+                            it.mimeType.startsWith("audio/", ignoreCase = true)
+                        } ?: throw IllegalStateException("AI TTS did not return audio data. Please try again.")
+                        audioPart.inlineData to audioPart.mimeType.lowercase()
+                    }
                 }
-                val audioPart = response.inlineDataParts.firstOrNull {
-                    it.mimeType.startsWith("audio/", ignoreCase = true)
-                } ?: throw IllegalStateException("AI TTS did not return audio data. Please try again.")
-
-                return audioPart.inlineData to audioPart.mimeType.lowercase()
             } catch (e: CancellationException) {
                 if (e is TimeoutCancellationException) {
                     currentCoroutineContext().ensureActive()
@@ -670,7 +730,7 @@ class GeminiTtsService(private val context: Context) {
         throw lastError ?: IllegalStateException("AI TTS failed after $TTS_RETRY_ATTEMPTS attempts.")
     }
 
-    private fun isTransientTtsFailure(e: Exception): Boolean {
+    internal fun isTransientTtsFailure(e: Exception): Boolean {
         if (isQuotaExceededError(e)) return false
         if (e is RequestTimeoutException || e is IOException) {
             return true
@@ -686,7 +746,7 @@ class GeminiTtsService(private val context: Context) {
         return false
     }
 
-    private fun isQuotaExceededError(e: Throwable): Boolean {
+    internal fun isQuotaExceededError(e: Throwable): Boolean {
         if (e is QuotaExceededException) return true
         val msg = e.message.orEmpty().lowercase()
         return Regex("\\b429\\b").containsMatchIn(msg) ||
@@ -694,7 +754,7 @@ class GeminiTtsService(private val context: Context) {
                 .any { it in msg }
     }
 
-    private fun isNetworkOrOfflineError(e: Throwable): Boolean {
+    internal fun isNetworkOrOfflineError(e: Throwable): Boolean {
         if (e is IOException) return true
         val msg = e.message.orEmpty().lowercase()
         return listOf("unable to resolve host", "failed to connect", "network", "offline", "socket", "timeout")
@@ -832,7 +892,7 @@ class GeminiTtsService(private val context: Context) {
         )
     }
 
-    private fun resolveHdCacheFile(
+    internal fun resolveHdCacheFile(
         engineMode: AiEngineMode,
         persona: VoicePersona,
         conditionedText: String
@@ -885,6 +945,7 @@ class GeminiTtsService(private val context: Context) {
     }
 
     private fun readAudioDurationMs(file: File): Long {
+        durationReaderOverride?.let { return it(file) }
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(file.absolutePath)

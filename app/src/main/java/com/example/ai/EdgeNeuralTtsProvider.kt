@@ -9,6 +9,7 @@ import com.example.data.model.AiEngineMode
 import com.example.data.model.VoicePersona
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -45,6 +46,7 @@ private const val EDGE_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.3650.75"
 private const val MOBILE_BACKUP_UA =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+private const val DECODE_TIMEOUT_MS = 18_000L
 
 private data class EdgeEndpointTarget(
     val hostUrl: String,
@@ -133,7 +135,12 @@ class EdgeNeuralTtsProvider(private val context: Context) {
         val audioData = mp3Bytes?.takeIf { it.isNotEmpty() }
             ?: throw (lastErr ?: IOException("Unable to reach Edge Neural TTS server."))
 
-        decodeMp3BytesToMonoPcm(audioData).copy(hasDistinctGenderVoice = true)
+        val decoded = withTimeout(DECODE_TIMEOUT_MS + 2_000L) {
+            runInterruptible(Dispatchers.IO) {
+                decodeMp3BytesToMonoPcm(audioData)
+            }
+        }
+        decoded.copy(hasDistinctGenderVoice = true)
     }
 
     suspend fun synthesizeBackupBurmeseToMonoPcm(
@@ -162,7 +169,12 @@ class EdgeNeuralTtsProvider(private val context: Context) {
                 bytes
             }
         }
-        decodeMp3BytesToMonoPcm(mp3Bytes).copy(hasDistinctGenderVoice = false)
+        val decoded = withTimeout(DECODE_TIMEOUT_MS + 2_000L) {
+            runInterruptible(Dispatchers.IO) {
+                decodeMp3BytesToMonoPcm(mp3Bytes)
+            }
+        }
+        decoded.copy(hasDistinctGenderVoice = false)
     }
 
     private suspend fun fetchEdgeAudioMp3(
@@ -390,8 +402,15 @@ class EdgeNeuralTtsProvider(private val context: Context) {
                 val info = MediaCodec.BufferInfo()
                 var sawInputEos = false
                 var sawOutputEos = false
+                val deadlineNs = System.nanoTime() + DECODE_TIMEOUT_MS * 1_000_000L
 
                 while (!sawOutputEos) {
+                    if (Thread.currentThread().isInterrupted) {
+                        throw IOException("Audio decode was interrupted.")
+                    }
+                    if (System.nanoTime() > deadlineNs) {
+                        throw IOException("Audio decode timed out after ${DECODE_TIMEOUT_MS}ms.")
+                    }
                     if (!sawInputEos) {
                         val inIdx = codec.dequeueInputBuffer(10_000L)
                         if (inIdx >= 0) {
