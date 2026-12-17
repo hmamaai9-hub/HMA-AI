@@ -6,18 +6,19 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.annotation.OptIn
+import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.audio.ChannelMixingAudioProcessor
 import androidx.media3.common.audio.ChannelMixingMatrix
 import androidx.media3.common.audio.SonicAudioProcessor
+import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.effect.RgbMatrix
 import androidx.media3.effect.ScaleAndRotateTransformation
-import androidx.media3.effect.SpeedChangeEffect
 import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
@@ -68,7 +69,7 @@ class Media3VideoExporter(private val context: Context) {
         var visualAssets: ExportVisualAssets? = null
 
         try {
-            val videoUri = Uri.parse(videoUriString)
+            val videoUri = videoUriString.toUri()
             val clipTimedCaptions = SubtitleTimelineSyncer
                 .buildSyncedSubtitlesFromClips(clips, splitLongLines = true)
                 .map { cue ->
@@ -120,9 +121,6 @@ class Media3VideoExporter(private val context: Context) {
                 }
 
                 val videoEffects = mutableListOf<Effect>()
-                if (abs(targetSpeed - 1.0f) > 0.006f) {
-                    videoEffects += SpeedChangeEffect(targetSpeed)
-                }
                 if (needsTransform) {
                     videoEffects += ScaleAndRotateTransformation.Builder()
                         .setScale(if (vt.isMirrored) -clampedScale else clampedScale, clampedScale)
@@ -141,10 +139,17 @@ class Media3VideoExporter(private val context: Context) {
                     }
                 }
 
-                EditedMediaItem.Builder(clippedMedia)
+                val editedItemBuilder = EditedMediaItem.Builder(clippedMedia)
                     .setRemoveAudio(!settings.includeOriginalAudio)
                     .setEffects(Effects(audioProcessors, videoEffects))
-                    .build()
+                if (abs(targetSpeed - 1.0f) > 0.006f) {
+                    val lockedSpeed = targetSpeed
+                    editedItemBuilder.setSpeed(object : SpeedProvider {
+                        override fun getSpeed(presentationTimeUs: Long): Float = lockedSpeed
+                        override fun getNextSpeedChangeTimeUs(timeUs: Long): Long = C.TIME_UNSET
+                    })
+                }
+                editedItemBuilder.build()
             }
 
             val videoTrackBuilder = EditedMediaItemSequence.Builder(

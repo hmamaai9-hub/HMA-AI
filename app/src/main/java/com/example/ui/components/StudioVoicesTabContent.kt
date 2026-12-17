@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import android.net.Uri
+import androidx.annotation.OptIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -71,6 +72,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.data.media.AudioSessionBoostHelper
 import com.example.data.model.AppUiLanguage
@@ -103,6 +105,7 @@ private enum class VoiceLineFilter {
     DONE
 }
 
+@OptIn(UnstableApi::class)
 @Composable
 fun StudioVoicesTabContent(
     uiLanguage: AppUiLanguage,

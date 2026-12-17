@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.core.graphics.scale
+import androidx.core.net.toUri
 import com.example.ai.ChapterKeyframeBatch
 import com.example.ai.VideoPayload
 import com.example.data.model.RecapLength
@@ -289,7 +291,7 @@ class VideoProcessor(private val context: Context) {
         selection: VideoSelection,
         length: RecapLength = RecapLength.STANDARD
     ): VideoPayload = withContext(Dispatchers.IO) {
-        val uri = Uri.parse(selection.uriString)
+        val uri = selection.uriString.toUri()
         val useChaptered = length.chapterCount > 1 ||
             (selection.durationMs >= 8L * 60_000L && length.targetBeats >= 10)
 
@@ -447,7 +449,7 @@ class VideoProcessor(private val context: Context) {
         val ratio = minOf(maxDim.toFloat() / width, maxDim.toFloat() / height)
         val targetW = (width * ratio).toInt().coerceAtLeast(1)
         val targetH = (height * ratio).toInt().coerceAtLeast(1)
-        return Bitmap.createScaledBitmap(source, targetW, targetH, true)
+        return source.scale(targetW, targetH)
     }
 
     companion object {

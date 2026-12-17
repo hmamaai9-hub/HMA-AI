@@ -62,7 +62,7 @@ jobs:
       - name: Prepare debug signing keystore
         run: |
           if [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
           elif [ ! -f debug.keystore ]; then
             keytool -genkeypair -v -keystore debug.keystore \
               -storepass android -alias androiddebugkey -keypass android \
@@ -71,10 +71,13 @@ jobs:
           fi
 
       - name: Run unit and Robolectric tests
-        run: ./gradlew :app:testDebugUnitTest --console=plain
+        run: ./gradlew :app:testDebugUnitTest --max-workers=2 -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" --console=plain
+
+      - name: Run Android Lint
+        run: ./gradlew :app:lintDebug --max-workers=2 -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" --console=plain
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --console=plain
+        run: ./gradlew :app:assembleDebug --max-workers=2 -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" --console=plain
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v7
@@ -91,10 +94,15 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "${RUNNER_TEMP}/upload-keystore.jks"
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "${RUNNER_TEMP}/upload-keystore.jks"
+            if ! keytool -list -keystore "${RUNNER_TEMP}/upload-keystore.jks" -storepass "$STORE_PASSWORD" -alias upload >/dev/null 2>&1; then
+              echo "::error::RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, or key alias 'upload' is invalid."
+              exit 1
+            fi
             echo "KEYSTORE_PATH=${RUNNER_TEMP}/upload-keystore.jks" >> "$GITHUB_ENV"
             echo "has_signing=true" >> "$GITHUB_OUTPUT"
           else
+            echo "Release signing secrets not configured; skipping signed Release APK/AAB and continuing with Debug APK."
             echo "has_signing=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -103,7 +111,7 @@ jobs:
         env:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease :app:bundleRelease --console=plain
+        run: ./gradlew :app:assembleRelease :app:bundleRelease --max-workers=2 -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8" --console=plain
 
       - name: Upload Release APK & AAB artifacts
         if: steps.release_check.outputs.has_signing == 'true'
@@ -158,6 +166,7 @@ jobs:
           {
             echo "### HMA AI Build Summary"
             echo "- Tests: Passed (:app:testDebugUnitTest)"
+            echo "- Android Lint: Passed (:app:lintDebug)"
             echo "- Debug APK: Built"
             if [[ "${HAS_SIGNING}" == "true" ]]; then
               echo "- Signed Release APK & AAB: Built (R8 enabled)"
@@ -179,6 +188,7 @@ jobs:
             gh release upload "$TAG_NAME" "${RUNNER_TEMP}"/release-assets/* --clobber
           else
             gh release create "$TAG_NAME" "${RUNNER_TEMP}"/release-assets/* \
+              --target "$GITHUB_SHA" \
               --title "HMA AI ${TAG_NAME}" \
               --generate-notes
           fi

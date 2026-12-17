@@ -20,6 +20,12 @@ import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import androidx.annotation.OptIn
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.scale
+import androidx.core.graphics.withClip
+import androidx.core.graphics.withSave
+import androidx.core.graphics.withTranslation
+import androidx.core.net.toUri
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.CanvasOverlay
 import com.example.R
@@ -120,7 +126,7 @@ internal object ExportVisualAssetLoader {
     private fun loadLogoBitmap(context: Context, presetId: String, customUri: String?): Bitmap? {
         if (presetId == "custom" && !customUri.isNullOrBlank()) {
             runCatching {
-                val parsed = Uri.parse(customUri)
+                val parsed = customUri.toUri()
                 if (parsed.scheme == "file" && parsed.path != null) {
                     val file = File(parsed.path!!)
                     if (file.exists()) return BitmapFactory.decodeFile(file.absolutePath)
@@ -143,19 +149,19 @@ internal object ExportVisualAssetLoader {
     ): Bitmap {
         val tinyW = 48
         val tinyH = (48f * source.height / source.width.coerceAtLeast(1)).roundToInt().coerceIn(24, 96)
-        val tiny = Bitmap.createScaledBitmap(source, tinyW, tinyH, true)
+        val tiny = source.scale(tinyW, tinyH)
         val blurredTiny = boxBlurBitmap(tiny, radius = 3, passes = 2)
         if (blurredTiny !== tiny && !tiny.isRecycled) tiny.recycle()
 
         val outW = 192
         val outH = (192f * blurredTiny.height / blurredTiny.width.coerceAtLeast(1)).roundToInt().coerceIn(96, 384)
-        val upscaled = Bitmap.createScaledBitmap(blurredTiny, outW, outH, true)
+        val upscaled = blurredTiny.scale(outW, outH)
         if (!blurredTiny.isRecycled) blurredTiny.recycle()
 
         val hasGrade = preset != ColorFilterPreset.ORIGINAL && intensity > 0.01f
         if (!hasGrade && !isMirrored) return upscaled
 
-        val processed = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val processed = createBitmap(outW, outH)
         val c = Canvas(processed)
         val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         if (hasGrade) {
@@ -354,11 +360,10 @@ internal class BurmeseUnifiedCanvasOverlay(
         bitmapPaint.alpha = 255
         margins.forEach { margin ->
             if (margin.width() > 1f && margin.height() > 1f) {
-                canvas.save()
-                canvas.clipRect(margin)
-                canvas.drawBitmap(backdrop, srcCrop, fullCanvas, bitmapPaint)
-                canvas.drawRect(margin, blurDimPaint)
-                canvas.restore()
+                canvas.withClip(margin) {
+                    drawBitmap(backdrop, srcCrop, fullCanvas, bitmapPaint)
+                    drawRect(margin, blurDimPaint)
+                }
             }
         }
     }
@@ -391,14 +396,14 @@ internal class BurmeseUnifiedCanvasOverlay(
 
         if (backdrop != null && !backdrop.isRecycled) {
             val srcCrop = centerCropSrcRect(backdrop.width, backdrop.height, canvasW / canvasH)
-            canvas.save()
-            val clipPath = android.graphics.Path().apply {
-                addRoundRect(rect, radius, radius, android.graphics.Path.Direction.CW)
+            canvas.withSave {
+                val clipPath = android.graphics.Path().apply {
+                    addRoundRect(rect, radius, radius, android.graphics.Path.Direction.CW)
+                }
+                clipPath(clipPath)
+                bitmapPaint.alpha = 225
+                drawBitmap(backdrop, srcCrop, RectF(0f, 0f, canvasW, canvasH), bitmapPaint)
             }
-            canvas.clipPath(clipPath)
-            bitmapPaint.alpha = 225
-            canvas.drawBitmap(backdrop, srcCrop, RectF(0f, 0f, canvasW, canvasH), bitmapPaint)
-            canvas.restore()
         }
 
         bgPaint.shader = LinearGradient(
@@ -459,12 +464,11 @@ internal class BurmeseUnifiedCanvasOverlay(
             canvas.drawRoundRect(RectF(left, top, left + boxW, top + boxH), r, r, bgPaint)
         }
 
-        canvas.save()
-        canvas.translate(left + (boxW - maxW) / 2f, top + padV)
-        titleTextPaint.style = Paint.Style.FILL
-        titleTextPaint.color = cfg.colorArgb
-        layout.draw(canvas)
-        canvas.restore()
+        canvas.withTranslation(left + (boxW - maxW) / 2f, top + padV) {
+            titleTextPaint.style = Paint.Style.FILL
+            titleTextPaint.color = cfg.colorArgb
+            layout.draw(this)
+        }
     }
 
     private fun drawLogoOverlay(canvas: Canvas, canvasW: Float, canvasH: Float) {
@@ -593,21 +597,20 @@ internal class BurmeseUnifiedCanvasOverlay(
             else canvas.drawRect(boxRect, bgPaint)
         }
 
-        canvas.save()
-        canvas.translate((canvasW - maxTextWidth) / 2f, top + padV)
-        val outlineDp = settings.outlineWidthDp.coerceIn(0f, 12f)
-        if (outlineDp > 0.15f) {
-            captionTextPaint.style = Paint.Style.STROKE
-            captionTextPaint.strokeJoin = Paint.Join.ROUND
-            captionTextPaint.strokeCap = Paint.Cap.ROUND
-            captionTextPaint.strokeWidth = (outlineDp * (fontSize / 20f)).coerceAtLeast(1.5f)
-            captionTextPaint.color = settings.outlineColorArgb
-            layout.draw(canvas)
+        canvas.withTranslation((canvasW - maxTextWidth) / 2f, top + padV) {
+            val outlineDp = settings.outlineWidthDp.coerceIn(0f, 12f)
+            if (outlineDp > 0.15f) {
+                captionTextPaint.style = Paint.Style.STROKE
+                captionTextPaint.strokeJoin = Paint.Join.ROUND
+                captionTextPaint.strokeCap = Paint.Cap.ROUND
+                captionTextPaint.strokeWidth = (outlineDp * (fontSize / 20f)).coerceAtLeast(1.5f)
+                captionTextPaint.color = settings.outlineColorArgb
+                layout.draw(this)
+            }
+            captionTextPaint.style = Paint.Style.FILL
+            captionTextPaint.color = settings.textColorArgb
+            layout.draw(this)
         }
-        captionTextPaint.style = Paint.Style.FILL
-        captionTextPaint.color = settings.textColorArgb
-        layout.draw(canvas)
-        canvas.restore()
     }
 
     private fun centerCropSrcRect(bmpW: Int, bmpH: Int, targetRatio: Float): Rect {

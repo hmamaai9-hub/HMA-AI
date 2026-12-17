@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import androidx.core.net.toUri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.GeminiRecapService
@@ -1181,7 +1182,7 @@ class HmaViewModel(application: Application) : AndroidViewModel(application) {
         speakerScanJob = viewModelScope.launch {
             try {
                 val quickFrames = videoProcessor.extractQuickRosterFrames(
-                    uri = Uri.parse(video.uriString),
+                    uri = video.uriString.toUri(),
                     durationMs = video.durationMs
                 )
                 val result = recapRepository.analyzeSpeakerRoster(
@@ -1561,7 +1562,7 @@ class HmaViewModel(application: Application) : AndroidViewModel(application) {
             )
             val restoredVoices = restoreSavedVoiceClipsForRecap(recap)
             try {
-                val selection = videoProcessor.inspectVideo(Uri.parse(rawUri))
+                val selection = videoProcessor.inspectVideo(rawUri.toUri())
                 _selectedVideo.value = selection
                 _prepProgress.value = MediaPrepProgress(progress = 1f, statusText = "", isPreparing = false)
                 _isInspectingVideo.value = false

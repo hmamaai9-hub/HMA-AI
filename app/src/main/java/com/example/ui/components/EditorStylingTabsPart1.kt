@@ -1,7 +1,7 @@
 package com.example.ui.components
 
 import android.graphics.BitmapFactory
-import android.net.Uri
+import androidx.core.net.toUri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -738,7 +738,7 @@ fun rememberLocalLogoBitmap(uriString: String?): androidx.compose.runtime.State<
         value = withContext(Dispatchers.IO) {
             if (uriString.isNullOrBlank()) return@withContext null
             runCatching {
-                val parsed = Uri.parse(uriString)
+                val parsed = uriString.toUri()
                 val stream = if (parsed.scheme == "file" && parsed.path != null) {
                     File(parsed.path!!).inputStream()
                 } else {

@@ -5,10 +5,11 @@ import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.RenderEffect as AndroidRenderEffect
 import android.media.MediaMetadataRetriever
-import android.net.Uri
 import android.os.Build
 import android.view.LayoutInflater
 import android.view.TextureView
+import android.widget.FrameLayout
+import androidx.annotation.OptIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -71,6 +72,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.net.toUri
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -86,6 +89,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+@OptIn(UnstableApi::class)
 @Composable
 fun EditorVideoViewport(
     video: VideoSelection,
@@ -119,7 +123,7 @@ fun EditorVideoViewport(
             var frame: Bitmap? = null
             val retriever = MediaMetadataRetriever()
             try {
-                retriever.setDataSource(context, Uri.parse(video.uriString))
+                retriever.setDataSource(context, video.uriString.toUri())
                 val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
                 val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
                 val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
@@ -222,7 +226,7 @@ fun EditorVideoViewport(
                     factory = { ctx ->
                         (LayoutInflater.from(ctx).inflate(
                             R.layout.editor_texture_player_view,
-                            null,
+                            FrameLayout(ctx),
                             false
                         ) as PlayerView).apply {
                             player = exoPlayer

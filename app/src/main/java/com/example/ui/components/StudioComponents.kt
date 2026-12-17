@@ -1,7 +1,7 @@
 package com.example.ui.components
 
-import android.net.Uri
 import android.widget.VideoView
+import androidx.core.net.toUri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -668,7 +668,7 @@ fun LiveSubtitleVideoPlayerCard(
                         AndroidView(
                             factory = { ctx ->
                                 VideoView(ctx).apply {
-                                    setVideoURI(Uri.parse(video.uriString))
+                                    setVideoURI(video.uriString.toUri())
                                     setOnPreparedListener { mp ->
                                         isPrepared = true
                                         mp.isLooping = false

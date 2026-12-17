@@ -86,5 +86,6 @@ For **Google Sign-In**, **Firestore Cloud Sync**, and **Firebase App Check** to 
 - **Local Verification Commands:**
   ```bash
   ./gradlew :app:testDebugUnitTest --console=plain
+  ./gradlew :app:lintDebug --console=plain
   ./gradlew :app:assembleDebug --console=plain
   ```

@@ -1,7 +1,7 @@
 package com.example.data.local
 
 import android.content.Context
-import android.net.Uri
+import androidx.core.net.toUri
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -283,7 +283,7 @@ class UserPreferencesRepository(private val context: Context) {
             val logoSettings = if (logoObj != null) {
                 val rawCustomUri = logoObj.optString("customUriString").takeIf { it.isNotBlank() }
                 val validCustomUri = rawCustomUri?.takeIf { uriStr ->
-                    val parsed = runCatching { Uri.parse(uriStr) }.getOrNull()
+                    val parsed = runCatching { uriStr.toUri() }.getOrNull()
                     if (parsed?.scheme == "file") {
                         val path = parsed.path
                         !path.isNullOrBlank() && File(path).exists()

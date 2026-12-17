@@ -82,8 +82,8 @@ class AndroidOfflineTtsProvider(private val context: Context) {
     }
 
     private fun configureMyanmarVoice(tts: TextToSpeech, persona: VoicePersona): Boolean {
-        val mmFull = Locale("my", "MM")
-        val mmLang = Locale("my")
+        val mmFull = Locale.forLanguageTag("my-MM")
+        val mmLang = Locale.forLanguageTag("my")
         val availability = tts.isLanguageAvailable(mmFull)
         val targetLocale = when {
             availability >= TextToSpeech.LANG_AVAILABLE -> mmFull

@@ -3,6 +3,7 @@ package com.example.ui.components
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.core.net.toUri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
@@ -213,7 +214,7 @@ fun TimelineEditorScreen(
 
     val exoPlayer = remember(video.uriString) {
         ExoPlayer.Builder(context).build().apply {
-            setMediaItem(MediaItem.fromUri(Uri.parse(video.uriString)))
+            setMediaItem(MediaItem.fromUri(video.uriString.toUri()))
             repeatMode = Player.REPEAT_MODE_ALL
             prepare()
         }

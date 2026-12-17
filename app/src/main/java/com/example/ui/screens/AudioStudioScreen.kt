@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.net.Uri
+import androidx.annotation.OptIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -89,6 +90,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.data.media.AudioSessionBoostHelper
 import com.example.data.model.AppUiLanguage
@@ -107,6 +109,7 @@ import kotlinx.coroutines.delay
 import java.io.File
 import java.util.Locale
 
+@OptIn(UnstableApi::class)
 @Composable
 fun AudioStudioScreen(
     uiLanguage: AppUiLanguage,
